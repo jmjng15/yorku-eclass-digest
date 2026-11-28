@@ -252,7 +252,7 @@ def main():
 
         due_ts = ev.get("timesort") or 0
         hours_left = (due_ts - now_ts) / 3600
-        shape = "🔺" if hours_left <= 24 else ("🔸" if hours_left <= 72 else "🔹")
+        shape = "♦️" if hours_left <= 24 else ("🔸" if hours_left <= 72 else "🔹")
 
         due_str = datetime.fromtimestamp(due_ts, TZ).strftime("%a %I:%M %p")
         c_obj = course_map.get(ev.get("course", {}).get("id"), ev.get("course", {}))
