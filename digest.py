@@ -67,19 +67,38 @@ def clean_text(text):
     return html.unescape(text or "").strip()
 
 
+def pad_badge(text, width=9):
+    if len(text) >= width:
+        return text
+    return text + ("\u00A0" * (width - len(text)))
+
+
 def is_lab_item(title):
     return bool(re.search(r"(?:^|[^a-zA-Z])labs?(?:\s*\d|\b)", title, re.IGNORECASE))
 
 
-def format_course(course_obj):
+def get_course_code(course_obj):
     raw = f"{course_obj.get('shortname', '')} {course_obj.get('fullname', '')}"
     match = re.search(r"(?:^|[^A-Za-z])([A-Za-z]{2,4})[\s_/-]?(\d{4})(?!\d)", raw)
     if match:
         code = f"{match.group(1).upper()} {match.group(2)}"
     else:
         code = (course_obj.get("shortname") or "COURSE").strip()[:9]
-    code = COURSE_ALIASES.get(code, code)
-    return f"`{code.ljust(9)}`"
+    return COURSE_ALIASES.get(code, code)
+
+
+def format_course(course_obj):
+    return f"`{pad_badge(get_course_code(course_obj))}`"
+
+
+def strip_course_prefix(title, code):
+    parts = code.split()
+    if len(parts) == 2:
+        pattern = rf"^{re.escape(parts[0])}\s*{re.escape(parts[1])}[\s:_-]+"
+        cleaned = re.sub(pattern, "", title, flags=re.IGNORECASE).strip()
+        if cleaned:
+            return cleaned
+    return title
 
 
 def get_exam_lines(now_dt):
@@ -91,10 +110,10 @@ def get_exam_lines(now_dt):
             exam_dt = datetime.strptime(dt_str, "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
             if exam_dt > now_dt:
                 unix_ts = int(exam_dt.timestamp())
-                pretty = exam_dt.strftime("%a %b %-d, %-I:%M %p").ljust(19)
+                pretty = pad_badge(exam_dt.strftime("%a %b %-d, %-I:%M %p"), width=19)
                 room_tag = f" · **{room}**" if room else ""
                 upcoming.append(
-                    (exam_dt, f"• `{label.ljust(9)}` `{pretty}`{room_tag} (<t:{unix_ts}:R>)")
+                    (exam_dt, f"• `{pad_badge(label)}` `{pretty}`{room_tag} (<t:{unix_ts}:R>)")
                 )
         except ValueError:
             pass
@@ -174,38 +193,45 @@ def get_finished_quiz_ids(course_ids, user_id):
     return finished
 
 
-def trim_field(lines, empty_text, sep="\n"):
+def trim_field(lines, empty_text, sep="\n", pad_bottom=False):
+    suffix = "\n\u200b" if pad_bottom else ""
     if not lines:
-        return empty_text
+        return empty_text + suffix
     out = []
     total = 0
+    limit = 1000 - len(suffix)
     for line in lines:
         add_len = len(line) + (len(sep) if out else 0)
-        if total + add_len > 1000:
+        if total + add_len > limit:
             out.append("*...and more on eClass*")
             break
         out.append(line)
         total += add_len
-    return sep.join(out)
+    return sep.join(out) + suffix
 
 
-def format_due_dates(assign_lines, lab_lines):
-    if not assign_lines and not lab_lines:
-        return "✅ *All caught up — no pending work due this week.*"
+def format_due_dates(lab_lines, assign_lines, pad_bottom=True):
+    suffix = "\n\u200b" if pad_bottom else ""
+    if not lab_lines and not assign_lines:
+        return "✅ *All caught up — no pending work due this week.*" + suffix
 
     blocks = []
-    if assign_lines:
-        blocks.append("\n\n".join(assign_lines))
     if lab_lines:
         blocks.append("\n\n".join(lab_lines))
+    if assign_lines:
+        blocks.append("\n\n".join(assign_lines))
 
     combined = "\n\n\u200b\n".join(blocks)
-    if len(combined) <= 1000:
-        return combined
+    if len(combined) + len(suffix) <= 1000:
+        return combined + suffix
 
-    # Fallback safe truncation if a week has many items
-    all_items = assign_lines + lab_lines
-    return trim_field(all_items, "✅ *All caught up — no pending work due this week.*", sep="\n\n")
+    all_items = lab_lines + assign_lines
+    return trim_field(
+        all_items,
+        "✅ *All caught up — no pending work due this week.*",
+        sep="\n\n",
+        pad_bottom=pad_bottom,
+    )
 
 
 def main():
@@ -229,15 +255,17 @@ def main():
     submitted_assigns = get_submitted_assign_ids(course_ids)
     finished_quizzes = get_finished_quiz_ids(course_ids, user_id)
 
-    # 1. Upcoming Due Dates (Assignments/Quizzes first, then Labs)
+    # 1. Upcoming Due Dates (Labs first, then Assignments/Quizzes)
     events_res = moodle_call(
         "core_calendar_get_action_events_by_timesort",
         timesortfrom=now_ts,
         timesortto=week_ahead_ts,
         limitnum=50,
     )
-    assign_lines = []
     lab_lines = []
+    assign_lines = []
+    min_hours_left = None
+
     for ev in sorted(events_res.get("events", []), key=lambda x: (x.get("timesort") or 0)):
         mod = ev.get("modulename", "")
         inst = ev.get("instance")
@@ -252,13 +280,18 @@ def main():
 
         due_ts = ev.get("timesort") or 0
         hours_left = (due_ts - now_ts) / 3600
+        if min_hours_left is None or hours_left < min_hours_left:
+            min_hours_left = hours_left
+
         shape = "♦️" if hours_left <= 24 else ("🔸" if hours_left <= 72 else "🔹")
 
-        due_str = datetime.fromtimestamp(due_ts, TZ).strftime("%a %I:%M %p")
+        due_str = datetime.fromtimestamp(due_ts, TZ).strftime("%a %-I:%M %p")
         c_obj = course_map.get(ev.get("course", {}).get("id"), ev.get("course", {}))
-        c_badge = format_course(c_obj)
+        c_code = get_course_code(c_obj)
+        c_badge = f"`{pad_badge(c_code)}`"
         raw_title = clean_text(ev.get("name") or "Untitled")
         title = re.sub(r"\s+(?:is due|closes)$", "", raw_title, flags=re.IGNORECASE)
+        title = strip_course_prefix(title, c_code)
         url = ev.get("url") or f"{ECLASS_URL}/my/"
 
         entry = f"{shape} {c_badge} · [**{title}**]({url})\n↳ Due `{due_str}` (<t:{due_ts}:R>)"
@@ -275,12 +308,15 @@ def main():
             if forum.get("type") != "news":
                 continue
             c_obj = course_map.get(forum.get("course"), {})
-            c_badge = format_course(c_obj)
+            c_code = get_course_code(c_obj)
+            c_badge = f"`{pad_badge(c_code)}`"
             disc_data = moodle_call("mod_forum_get_forum_discussions", forumid=forum["id"])
             for d in disc_data.get("discussions", []):
                 posted_ts = max((d.get("timemodified") or 0), (d.get("created") or 0))
                 if posted_ts >= day_ago_ts:
-                    subject = clean_text(d.get("subject") or "Announcement")
+                    subject = strip_course_prefix(
+                        clean_text(d.get("subject") or "Announcement"), c_code
+                    )
                     disc_id = d.get("discussion", d.get("id"))
                     url = f"{ECLASS_URL}/mod/forum/discuss.php?d={disc_id}"
                     announcement_lines.append(f"• {c_badge} [**{subject}**]({url})")
@@ -288,7 +324,8 @@ def main():
     # 3. New Lecture Slides & Files (Last 24h)
     file_lines = []
     for c in active_courses:
-        c_badge = format_course(c)
+        c_code = get_course_code(c)
+        c_badge = f"`{pad_badge(c_code)}`"
         sections = moodle_call("core_course_get_contents", courseid=c["id"])
         for sec in sections:
             sec_name = clean_text(sec.get("name"))
@@ -302,31 +339,41 @@ def main():
                     + [0]
                 )
                 if latest_ts >= day_ago_ts:
-                    m_name = clean_text(mod.get("name") or "Course File")
+                    m_name = strip_course_prefix(
+                        clean_text(mod.get("name") or "Course File"), c_code
+                    )
                     m_url = mod.get("url") or f"{ECLASS_URL}/course/view.php?id={c['id']}"
                     sec_tag = f" *({sec_name})*" if sec_name and sec_name != "General" else ""
                     file_lines.append(f"• {c_badge} [**{m_name}**]({m_url}){sec_tag}")
 
+    exam_lines = get_exam_lines(now_dt)
+    has_exams = bool(exam_lines)
+
     fields = [
         {
             "name": "⏰ Upcoming Due Dates",
-            "value": format_due_dates(assign_lines, lab_lines),
+            "value": format_due_dates(lab_lines, assign_lines, pad_bottom=True),
             "inline": False,
         },
         {
             "name": "📢 New Announcements (Last 24h)",
-            "value": trim_field(announcement_lines, "*No new announcements.*"),
+            "value": trim_field(
+                announcement_lines, "*No new announcements.*", pad_bottom=True
+            ),
             "inline": False,
         },
         {
             "name": "📂 New Lecture Slides & Files (Last 24h)",
-            "value": trim_field(file_lines, "*No new slides or files uploaded.*"),
+            "value": trim_field(
+                file_lines,
+                "*No new slides or files uploaded.*",
+                pad_bottom=has_exams,
+            ),
             "inline": False,
         },
     ]
 
-    exam_lines = get_exam_lines(now_dt)
-    if exam_lines:
+    if has_exams:
         fields.append(
             {
                 "name": "🎓 Exam Dates",
@@ -335,13 +382,20 @@ def main():
             }
         )
 
+    if min_hours_left is not None and min_hours_left <= 24:
+        embed_color = 0xFF2E4C
+    elif min_hours_left is not None and min_hours_left <= 72:
+        embed_color = 0xF59E0B
+    else:
+        embed_color = 0xE31837
+
     date_header = now_dt.strftime("%A, %B %-d, %Y")
     payload = {
         "embeds": [
             {
                 "title": "📚 YorkU eClass Morning Digest",
-                "description": f"*{date_header}*",
-                "color": 0xE31837,
+                "description": f"*{date_header}*\n\u200b",
+                "color": embed_color,
                 "fields": fields,
             }
         ]
