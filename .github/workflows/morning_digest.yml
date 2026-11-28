@@ -1,8 +1,6 @@
 name: YorkU eClass Morning Digest
 
 on:
-  schedule:
-    - cron: '0 10 * * *' # 5:00 AM EST
   repository_dispatch:
     types: [run-digest]
   workflow_dispatch:
