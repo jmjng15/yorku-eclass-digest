@@ -21,6 +21,9 @@ EXAM_START_DATE = ""
 # Optional: rename specific course codes (e.g., {"MATH 1013": "CALC 1013"})
 COURSE_ALIASES = {}
 
+# Single consistent embed accent color (YorkU Red)
+EMBED_COLOR = 0xE31837
+
 ECLASS_URL = "https://eclass.yorku.ca"
 TZ = ZoneInfo("America/Toronto")
 
@@ -87,10 +90,6 @@ def get_course_code(course_obj):
     return COURSE_ALIASES.get(code, code)
 
 
-def format_course(course_obj):
-    return f"`{pad_badge(get_course_code(course_obj))}`"
-
-
 def strip_course_prefix(title, code):
     parts = code.split()
     if len(parts) == 2:
@@ -101,6 +100,19 @@ def strip_course_prefix(title, code):
     return title
 
 
+def format_countdown(delta):
+    total_secs = max(0, int(delta.total_seconds()))
+    days = total_secs // 86400
+    hours = (total_secs % 86400) // 3600
+    d_label = "day" if days == 1 else "days"
+    h_label = "hr" if hours == 1 else "hrs"
+    if days > 0:
+        return f"{days} {d_label}, {hours} {h_label}"
+    mins = (total_secs % 3600) // 60
+    m_label = "min" if mins == 1 else "mins"
+    return f"{hours} {h_label}, {mins} {m_label}"
+
+
 def get_exam_lines(now_dt):
     upcoming = []
     for entry in EXAMS:
@@ -109,11 +121,11 @@ def get_exam_lines(now_dt):
         try:
             exam_dt = datetime.strptime(dt_str, "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
             if exam_dt > now_dt:
-                unix_ts = int(exam_dt.timestamp())
+                countdown = format_countdown(exam_dt - now_dt)
                 pretty = pad_badge(exam_dt.strftime("%a %b %-d, %-I:%M %p"), width=19)
                 room_tag = f" · **{room}**" if room else ""
                 upcoming.append(
-                    (exam_dt, f"• `{pad_badge(label)}` `{pretty}`{room_tag} (<t:{unix_ts}:R>)")
+                    (exam_dt, f"• `{pad_badge(label)}` `{pretty}`{room_tag} · **{countdown}**")
                 )
         except ValueError:
             pass
@@ -264,7 +276,6 @@ def main():
     )
     lab_lines = []
     assign_lines = []
-    min_hours_left = None
 
     for ev in sorted(events_res.get("events", []), key=lambda x: (x.get("timesort") or 0)):
         mod = ev.get("modulename", "")
@@ -280,9 +291,6 @@ def main():
 
         due_ts = ev.get("timesort") or 0
         hours_left = (due_ts - now_ts) / 3600
-        if min_hours_left is None or hours_left < min_hours_left:
-            min_hours_left = hours_left
-
         shape = "♦️" if hours_left <= 24 else ("🔸" if hours_left <= 72 else "🔹")
 
         due_str = datetime.fromtimestamp(due_ts, TZ).strftime("%a %-I:%M %p")
@@ -301,25 +309,45 @@ def main():
             assign_lines.append(entry)
 
     # 2. New Announcements (Last 24h)
-    announcement_lines = []
+    raw_announcements = []
+    seen_discussions = set()
     if course_ids:
         forums = moodle_call("mod_forum_get_forums_by_courses", courseids=course_ids)
         for forum in forums:
-            if forum.get("type") != "news":
+            forum_type = forum.get("type", "")
+            forum_name = clean_text(forum.get("name")).lower()
+            if forum_type != "news" and "announcement" not in forum_name:
                 continue
             c_obj = course_map.get(forum.get("course"), {})
             c_code = get_course_code(c_obj)
             c_badge = f"`{pad_badge(c_code)}`"
-            disc_data = moodle_call("mod_forum_get_forum_discussions", forumid=forum["id"])
+            try:
+                disc_data = moodle_call(
+                    "mod_forum_get_forum_discussions", forumid=forum["id"]
+                )
+            except Exception:
+                continue
             for d in disc_data.get("discussions", []):
-                posted_ts = max((d.get("timemodified") or 0), (d.get("created") or 0))
-                if posted_ts >= day_ago_ts:
+                disc_id = d.get("discussion") or d.get("id")
+                if disc_id in seen_discussions:
+                    continue
+                posted_ts = max(
+                    (d.get("timemodified") or 0),
+                    (d.get("created") or 0),
+                    (d.get("timestart") or 0),
+                )
+                if day_ago_ts <= posted_ts <= now_ts:
+                    seen_discussions.add(disc_id)
                     subject = strip_course_prefix(
                         clean_text(d.get("subject") or "Announcement"), c_code
                     )
-                    disc_id = d.get("discussion", d.get("id"))
                     url = f"{ECLASS_URL}/mod/forum/discuss.php?d={disc_id}"
-                    announcement_lines.append(f"• {c_badge} [**{subject}**]({url})")
+                    raw_announcements.append(
+                        (posted_ts, f"• {c_badge} [**{subject}**]({url})")
+                    )
+
+    raw_announcements.sort(key=lambda x: x[0], reverse=True)
+    announcement_lines = [line for _, line in raw_announcements]
 
     # 3. New Lecture Slides & Files (Last 24h)
     file_lines = []
@@ -382,20 +410,13 @@ def main():
             }
         )
 
-    if min_hours_left is not None and min_hours_left <= 24:
-        embed_color = 0xFF2E4C
-    elif min_hours_left is not None and min_hours_left <= 72:
-        embed_color = 0xF59E0B
-    else:
-        embed_color = 0xE31837
-
     date_header = now_dt.strftime("%A, %B %-d, %Y")
     payload = {
         "embeds": [
             {
                 "title": "📚 YorkU eClass Morning Digest",
                 "description": f"*{date_header}*\n\u200b",
-                "color": embed_color,
+                "color": EMBED_COLOR,
                 "fields": fields,
             }
         ]
