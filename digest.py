@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import urllib.parse
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
@@ -21,16 +22,22 @@ EXAM_START_DATE = ""
 # Optional: rename specific course codes (e.g., {"MATH 1013": "CALC 1013"})
 COURSE_ALIASES = {}
 
+# Lookahead for Upcoming Due Dates (days) and lookback for new posts/files (hours)
+LOOKAHEAD_DAYS = 7
+LOOKBACK_HOURS = 25
+
 # Single consistent embed accent color (YorkU Red)
 EMBED_COLOR = 0xE31837
 
 ECLASS_URL = "https://eclass.yorku.ca"
 TZ = ZoneInfo("America/Toronto")
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def load_local_env():
-    if os.path.exists(".env"):
-        with open(".env", "r", encoding="utf-8") as f:
+    env_path = os.path.join(SCRIPT_DIR, ".env")
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if line and not line.startswith("#") and "=" in line:
@@ -205,27 +212,55 @@ def get_finished_quiz_ids(course_ids, user_id):
     return finished
 
 
-def trim_field(lines, empty_text, sep="\n", pad_bottom=False):
+def chunk_lines(lines, sep="\n", limit=1000):
+    chunks = []
+    cur = []
+    cur_len = 0
+    for line in lines:
+        safe_line = line if len(line) <= limit else line[: limit - 3] + "..."
+        add_len = len(safe_line) + (len(sep) if cur else 0)
+        if cur and cur_len + add_len > limit:
+            chunks.append(sep.join(cur))
+            cur = [safe_line]
+            cur_len = len(safe_line)
+        else:
+            cur.append(safe_line)
+            cur_len += add_len
+    if cur:
+        chunks.append(sep.join(cur))
+    return chunks
+
+
+def build_section_fields(title, lines, empty_text, sep="\n", pad_bottom=False):
     suffix = "\n\u200b" if pad_bottom else ""
     if not lines:
-        return empty_text + suffix
-    out = []
-    total = 0
-    limit = 1000 - len(suffix)
-    for line in lines:
-        add_len = len(line) + (len(sep) if out else 0)
-        if total + add_len > limit:
-            out.append("*...and more on eClass*")
-            break
-        out.append(line)
-        total += add_len
-    return sep.join(out) + suffix
+        return [{"name": title, "value": empty_text + suffix, "inline": False}]
+
+    chunks = chunk_lines(lines, sep=sep, limit=1000 - len(suffix))
+    fields = []
+    for idx, chunk in enumerate(chunks):
+        val = chunk + (suffix if idx == len(chunks) - 1 else "")
+        fields.append(
+            {
+                "name": title if idx == 0 else "\u200b",
+                "value": val,
+                "inline": False,
+            }
+        )
+    return fields
 
 
-def format_due_dates(lab_lines, assign_lines, pad_bottom=True):
+def build_due_date_fields(lab_lines, assign_lines, pad_bottom=True):
+    title = "⏰ Upcoming Due Dates"
     suffix = "\n\u200b" if pad_bottom else ""
     if not lab_lines and not assign_lines:
-        return "✅ *All caught up — no pending work due this week.*" + suffix
+        return [
+            {
+                "name": title,
+                "value": "✅ *All caught up — no pending work due this week.*" + suffix,
+                "inline": False,
+            }
+        ]
 
     blocks = []
     if lab_lines:
@@ -235,22 +270,77 @@ def format_due_dates(lab_lines, assign_lines, pad_bottom=True):
 
     combined = "\n\n\u200b\n".join(blocks)
     if len(combined) + len(suffix) <= 1000:
-        return combined + suffix
+        return [{"name": title, "value": combined + suffix, "inline": False}]
 
-    all_items = lab_lines + assign_lines
-    return trim_field(
-        all_items,
-        "✅ *All caught up — no pending work due this week.*",
-        sep="\n\n",
-        pad_bottom=pad_bottom,
-    )
+    # Spill across continuation fields with zero truncation when many items exist
+    raw_chunks = []
+    if lab_lines:
+        raw_chunks.extend(chunk_lines(lab_lines, sep="\n\n", limit=990))
+    if lab_lines and assign_lines:
+        raw_chunks[-1] = raw_chunks[-1] + "\n\u200b"
+    if assign_lines:
+        raw_chunks.extend(chunk_lines(assign_lines, sep="\n\n", limit=990))
+
+    fields = []
+    for idx, chunk in enumerate(raw_chunks):
+        val = chunk + (suffix if idx == len(raw_chunks) - 1 else "")
+        fields.append(
+            {
+                "name": title if idx == 0 else "\u200b",
+                "value": val,
+                "inline": False,
+            }
+        )
+    return fields
+
+
+def send_embeds(title, description, color, fields):
+    embeds = []
+    cur_fields = []
+    cur_chars = len(title) + len(description)
+
+    for f in fields:
+        f_chars = len(f["name"]) + len(f["value"])
+        if cur_fields and (cur_chars + f_chars > 5500 or len(cur_fields) >= 24):
+            embeds.append(cur_fields)
+            cur_fields = [f]
+            cur_chars = len(title) + 10 + f_chars
+        else:
+            cur_fields.append(f)
+            cur_chars += f_chars
+
+    if cur_fields:
+        embeds.append(cur_fields)
+
+    for idx, field_batch in enumerate(embeds):
+        embed_obj = {
+            "title": title if idx == 0 else f"{title} (cont.)",
+            "color": color,
+            "fields": field_batch,
+        }
+        if idx == 0:
+            embed_obj["description"] = description
+
+        subprocess.run(
+            [
+                "curl", "-sS", "-f",
+                "-H", "Content-Type: application/json",
+                "-d", "@-",
+                WEBHOOK,
+            ],
+            input=json.dumps({"embeds": [embed_obj]}),
+            text=True,
+            check=True,
+        )
+        if idx < len(embeds) - 1:
+            time.sleep(0.5)
 
 
 def main():
     now_dt = datetime.now(TZ)
     now_ts = int(now_dt.timestamp())
-    day_ago_ts = now_ts - 86400
-    week_ahead_ts = now_ts + (7 * 86400)
+    lookback_ts = now_ts - (LOOKBACK_HOURS * 3600)
+    lookahead_ts = now_ts + (LOOKAHEAD_DAYS * 86400)
 
     site_info = moodle_call("core_webservice_get_site_info")
     user_id = site_info["userid"]
@@ -258,7 +348,7 @@ def main():
     courses = moodle_call("core_enrol_get_users_courses", userid=user_id)
     active_courses = [
         c for c in courses
-        if not c.get("enddate") or c["enddate"] > day_ago_ts
+        if not c.get("enddate") or c["enddate"] > lookback_ts
     ]
     course_map = {c["id"]: c for c in active_courses}
     course_ids = list(course_map.keys())
@@ -271,8 +361,8 @@ def main():
     events_res = moodle_call(
         "core_calendar_get_action_events_by_timesort",
         timesortfrom=now_ts,
-        timesortto=week_ahead_ts,
-        limitnum=50,
+        timesortto=lookahead_ts,
+        limitnum=100,
     )
     lab_lines = []
     assign_lines = []
@@ -282,12 +372,15 @@ def main():
         inst = ev.get("instance")
         cmid = ev.get("cmid")
 
-        if cmid and cmid in completed_cmids:
-            continue
-        if mod == "assign" and inst in submitted_assigns:
-            continue
-        if mod == "quiz" and inst in finished_quizzes:
-            continue
+        if mod == "assign":
+            if inst in submitted_assigns:
+                continue
+        elif mod == "quiz":
+            if inst in finished_quizzes:
+                continue
+        else:
+            if cmid and cmid in completed_cmids:
+                continue
 
         due_ts = ev.get("timesort") or 0
         hours_left = (due_ts - now_ts) / 3600
@@ -323,20 +416,27 @@ def main():
             c_badge = f"`{pad_badge(c_code)}`"
             try:
                 disc_data = moodle_call(
-                    "mod_forum_get_forum_discussions", forumid=forum["id"]
+                    "mod_forum_get_forum_discussions",
+                    forumid=forum["id"],
+                    perpage=50,
                 )
             except Exception:
                 continue
             for d in disc_data.get("discussions", []):
+                if d.get("uservisible") is False:
+                    continue
                 disc_id = d.get("discussion") or d.get("id")
                 if disc_id in seen_discussions:
+                    continue
+                start_ts = d.get("timestart") or 0
+                if start_ts > now_ts:
                     continue
                 posted_ts = max(
                     (d.get("timemodified") or 0),
                     (d.get("created") or 0),
-                    (d.get("timestart") or 0),
+                    start_ts,
                 )
-                if day_ago_ts <= posted_ts <= now_ts:
+                if posted_ts >= lookback_ts:
                     seen_discussions.add(disc_id)
                     subject = strip_course_prefix(
                         clean_text(d.get("subject") or "Announcement"), c_code
@@ -356,82 +456,81 @@ def main():
         c_badge = f"`{pad_badge(c_code)}`"
         sections = moodle_call("core_course_get_contents", courseid=c["id"])
         for sec in sections:
+            if sec.get("uservisible") is False:
+                continue
             sec_name = clean_text(sec.get("name"))
+            sec_tag = f" *({sec_name})*" if sec_name and sec_name != "General" else ""
             for mod in sec.get("modules", []):
-                if mod.get("modname") not in ("resource", "folder", "url", "page"):
+                if mod.get("uservisible") is False:
                     continue
-                contents = mod.get("contents", [])
-                latest_ts = max(
-                    [(item.get("timemodified") or 0) for item in contents]
-                    + [(item.get("timecreated") or 0) for item in contents]
-                    + [0]
+                mod_type = mod.get("modname")
+                if mod_type not in ("resource", "folder", "url", "page", "book"):
+                    continue
+
+                m_name = strip_course_prefix(
+                    clean_text(mod.get("name") or "Course File"), c_code
                 )
-                if latest_ts >= day_ago_ts:
-                    m_name = strip_course_prefix(
-                        clean_text(mod.get("name") or "Course File"), c_code
+                m_url = mod.get("url") or f"{ECLASS_URL}/course/view.php?id={c['id']}"
+                contents = mod.get("contents", [])
+
+                if mod_type == "folder":
+                    seen_files = set()
+                    for item in contents:
+                        item_ts = max(
+                            (item.get("timemodified") or 0),
+                            (item.get("timecreated") or 0),
+                        )
+                        if item_ts >= lookback_ts:
+                            fname = clean_text(
+                                item.get("filename") or item.get("filepath") or "New File"
+                            )
+                            if fname and fname not in seen_files:
+                                seen_files.add(fname)
+                                label = f"{m_name} → {fname}" if m_name else fname
+                                file_lines.append(
+                                    f"• {c_badge} [**{label}**]({m_url}){sec_tag}"
+                                )
+                else:
+                    latest_ts = max(
+                        [(item.get("timemodified") or 0) for item in contents]
+                        + [(item.get("timecreated") or 0) for item in contents]
+                        + [(mod.get("timemodified") or 0), (mod.get("timecreated") or 0)]
                     )
-                    m_url = mod.get("url") or f"{ECLASS_URL}/course/view.php?id={c['id']}"
-                    sec_tag = f" *({sec_name})*" if sec_name and sec_name != "General" else ""
-                    file_lines.append(f"• {c_badge} [**{m_name}**]({m_url}){sec_tag}")
+                    if latest_ts >= lookback_ts:
+                        file_lines.append(
+                            f"• {c_badge} [**{m_name}**]({m_url}){sec_tag}"
+                        )
 
     exam_lines = get_exam_lines(now_dt)
     has_exams = bool(exam_lines)
 
-    fields = [
-        {
-            "name": "⏰ Upcoming Due Dates",
-            "value": format_due_dates(lab_lines, assign_lines, pad_bottom=True),
-            "inline": False,
-        },
-        {
-            "name": "📢 New Announcements (Last 24h)",
-            "value": trim_field(
-                announcement_lines, "*No new announcements.*", pad_bottom=True
-            ),
-            "inline": False,
-        },
-        {
-            "name": "📂 New Lecture Slides & Files (Last 24h)",
-            "value": trim_field(
-                file_lines,
-                "*No new slides or files uploaded.*",
-                pad_bottom=has_exams,
-            ),
-            "inline": False,
-        },
-    ]
-
-    if has_exams:
-        fields.append(
-            {
-                "name": "🎓 Exam Dates",
-                "value": trim_field(exam_lines, ""),
-                "inline": False,
-            }
+    fields = []
+    fields.extend(build_due_date_fields(lab_lines, assign_lines, pad_bottom=True))
+    fields.extend(
+        build_section_fields(
+            "📢 New Announcements (Last 24h)",
+            announcement_lines,
+            "*No new announcements.*",
+            pad_bottom=True,
         )
+    )
+    fields.extend(
+        build_section_fields(
+            "📂 New Lecture Slides & Files (Last 24h)",
+            file_lines,
+            "*No new slides or files uploaded.*",
+            pad_bottom=has_exams,
+        )
+    )
+    if has_exams:
+        fields.extend(build_section_fields("🎓 Exam Dates", exam_lines, ""))
 
     date_header = now_dt.strftime("%A, %B %-d, %Y")
-    payload = {
-        "embeds": [
-            {
-                "title": "📚 YorkU eClass Morning Digest",
-                "description": f"*{date_header}*\n\u200b",
-                "color": EMBED_COLOR,
-                "fields": fields,
-            }
-        ]
-    }
-
-    subprocess.run(
-        [
-            "curl", "-sS", "-f",
-            "-H", "Content-Type: application/json",
-            "-d", "@-",
-            WEBHOOK,
-        ],
-        input=json.dumps(payload),
-        text=True,
-        check=True,
+    send_embeds(
+        title="📚 YorkU eClass Morning Digest",
+        description=f"*{date_header}*\n\u200b",
+        color=EMBED_COLOR,
+        fields=fields,
     )
 
 
