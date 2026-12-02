@@ -358,16 +358,40 @@ def main():
     finished_quizzes = get_finished_quiz_ids(course_ids, user_id)
 
     # 1. Upcoming Due Dates (Labs first, then Assignments/Quizzes)
-    events_res = moodle_call(
-        "core_calendar_get_action_events_by_timesort",
-        timesortfrom=now_ts,
-        timesortto=lookahead_ts,
-        limitnum=100,
-    )
+    all_events = []
+    seen_ev_ids = set()
+    after_id = None
+    while True:
+        cal_params = {
+            "timesortfrom": now_ts,
+            "timesortto": lookahead_ts,
+            "limitnum": 50,
+        }
+        if after_id is not None:
+            cal_params["aftereventid"] = after_id
+        events_res = moodle_call(
+            "core_calendar_get_action_events_by_timesort", **cal_params
+        )
+        batch = events_res.get("events", [])
+        if not batch:
+            break
+        added = 0
+        for item in batch:
+            ev_id = item.get("id")
+            if ev_id not in seen_ev_ids:
+                seen_ev_ids.add(ev_id)
+                all_events.append(item)
+                added += 1
+        if len(batch) < 50 or added == 0:
+            break
+        after_id = events_res.get("lastid") or batch[-1].get("id")
+        if after_id is None:
+            break
+
     lab_lines = []
     assign_lines = []
 
-    for ev in sorted(events_res.get("events", []), key=lambda x: (x.get("timesort") or 0)):
+    for ev in sorted(all_events, key=lambda x: (x.get("timesort") or 0)):
         mod = ev.get("modulename", "")
         inst = ev.get("instance")
         cmid = ev.get("cmid")
