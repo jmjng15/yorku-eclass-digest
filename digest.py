@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 import urllib.parse
 from datetime import date, datetime
@@ -22,7 +23,7 @@ EXAM_START_DATE = ""
 # Optional: rename specific course codes (e.g., {"MATH 1013": "CALC 1013"})
 COURSE_ALIASES = {}
 
-# Lookahead for Upcoming Due Dates (days) and lookback for new posts/files (hours)
+# Lookahead for Upcoming Due Dates (days) and lookback for new posts/files/grades (hours)
 LOOKAHEAD_DAYS = 7
 LOOKBACK_HOURS = 25
 
@@ -30,6 +31,7 @@ LOOKBACK_HOURS = 25
 EMBED_COLOR = 0xE31837
 
 ECLASS_URL = "https://eclass.yorku.ca"
+LAUNCH_URL = f"{ECLASS_URL}/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=12345"
 TZ = ZoneInfo("America/Toronto")
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -75,6 +77,10 @@ def moodle_call(wsfunction, **params):
 
 def clean_text(text):
     return html.unescape(text or "").strip()
+
+
+def strip_html(text):
+    return clean_text(re.sub(r"<[^>]+>", "", text or ""))
 
 
 def pad_badge(text, width=9):
@@ -212,6 +218,74 @@ def get_finished_quiz_ids(course_ids, user_id):
     return finished
 
 
+def get_new_grade_lines(active_courses, user_id, lookback_ts):
+    raw_grades = []
+    for c in active_courses:
+        c_code = get_course_code(c)
+        c_badge = f"`{pad_badge(c_code)}`"
+        try:
+            res = moodle_call(
+                "gradereport_user_get_grade_items",
+                courseid=c["id"],
+                userid=user_id,
+            )
+        except Exception:
+            continue
+
+        for report in res.get("usergrades", []):
+            for item in report.get("gradeitems", []):
+                if item.get("itemtype") in ("course", "category"):
+                    continue
+                if item.get("hidden"):
+                    continue
+                graded_ts = item.get("gradedategraded") or 0
+                if graded_ts < lookback_ts:
+                    continue
+
+                grade_str = strip_html(item.get("gradeformatted") or "")
+                if not grade_str or grade_str == "-":
+                    continue
+
+                grademax = item.get("grademax")
+                if (
+                    "/" not in grade_str
+                    and isinstance(grademax, (int, float))
+                    and grademax > 0
+                ):
+                    max_fmt = (
+                        str(int(grademax))
+                        if float(grademax).is_integer()
+                        else f"{grademax:g}"
+                    )
+                    score_display = f"{grade_str}/{max_fmt}"
+                else:
+                    score_display = grade_str
+
+                pct_str = strip_html(item.get("percentageformatted") or "")
+                if pct_str and pct_str != "-" and pct_str not in score_display:
+                    score_display = f"{score_display} ({pct_str})"
+
+                title = strip_course_prefix(
+                    strip_html(item.get("itemname") or "Graded Item"), c_code
+                )
+                cmid = item.get("cmid")
+                modname = item.get("itemmodule")
+                if cmid and modname:
+                    url = f"{ECLASS_URL}/mod/{modname}/view.php?id={cmid}"
+                else:
+                    url = f"{ECLASS_URL}/grade/report/user/index.php?id={c['id']}"
+
+                raw_grades.append(
+                    (
+                        graded_ts,
+                        f"• {c_badge} [**{title}**]({url}) · **{score_display}**",
+                    )
+                )
+
+    raw_grades.sort(key=lambda x: x[0], reverse=True)
+    return [line for _, line in raw_grades]
+
+
 def chunk_lines(lines, sep="\n", limit=1000):
     chunks = []
     cur = []
@@ -272,7 +346,6 @@ def build_due_date_fields(lab_lines, assign_lines, pad_bottom=True):
     if len(combined) + len(suffix) <= 1000:
         return [{"name": title, "value": combined + suffix, "inline": False}]
 
-    # Spill across continuation fields with zero truncation when many items exist
     raw_chunks = []
     if lab_lines:
         raw_chunks.extend(chunk_lines(lab_lines, sep="\n\n", limit=990))
@@ -336,13 +409,34 @@ def send_embeds(title, description, color, fields):
             time.sleep(0.5)
 
 
+def send_token_expired_alert():
+    send_embeds(
+        title="⚠️ YorkU eClass Token Expired",
+        description=(
+            "Your `ECLASS_TOKEN` was rejected by eClass (`Access control exception`).\n\n"
+            f"1. Log into [eClass]({ECLASS_URL}) and open [Mobile Token Launch]({LAUNCH_URL}) with DevTools (`F12` → Network).\n"
+            "2. Copy the `moodlemobile://token=...` string and run:\n"
+            "`python ~/yorku-eclass-digest/update_token.py`"
+        ),
+        color=EMBED_COLOR,
+        fields=[],
+    )
+
+
 def main():
     now_dt = datetime.now(TZ)
     now_ts = int(now_dt.timestamp())
     lookback_ts = now_ts - (LOOKBACK_HOURS * 3600)
     lookahead_ts = now_ts + (LOOKAHEAD_DAYS * 86400)
 
-    site_info = moodle_call("core_webservice_get_site_info")
+    try:
+        site_info = moodle_call("core_webservice_get_site_info")
+    except RuntimeError as err:
+        if "access control" in str(err).lower() or "invalidtoken" in str(err).lower():
+            send_token_expired_alert()
+            sys.exit(1)
+        raise
+
     user_id = site_info["userid"]
 
     courses = moodle_call("core_enrol_get_users_courses", userid=user_id)
@@ -525,6 +619,10 @@ def main():
                             f"• {c_badge} [**{m_name}**]({m_url}){sec_tag}"
                         )
 
+    # 4. New Grades (Last 24h) — only rendered if at least one new grade exists
+    grade_lines = get_new_grade_lines(active_courses, user_id, lookback_ts)
+    has_grades = bool(grade_lines)
+
     exam_lines = get_exam_lines(now_dt)
     has_exams = bool(exam_lines)
 
@@ -543,9 +641,18 @@ def main():
             "📂 New Lecture Slides & Files (Last 24h)",
             file_lines,
             "*No new slides or files uploaded.*",
-            pad_bottom=has_exams,
+            pad_bottom=(has_grades or has_exams),
         )
     )
+    if has_grades:
+        fields.extend(
+            build_section_fields(
+                "📊 New Grades (Last 24h)",
+                grade_lines,
+                "",
+                pad_bottom=has_exams,
+            )
+        )
     if has_exams:
         fields.extend(build_section_fields("🎓 Exam Dates", exam_lines, ""))
 
