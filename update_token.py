@@ -16,25 +16,27 @@ ENV_PATH = os.path.join(SCRIPT_DIR, ".env")
 def extract_token(raw_input):
     text = raw_input.strip().strip('"').strip("'")
     if "token=" in text:
-        text = text.split("token=", 1)[1].split("&", 1)[0]
+        text = text.split("token=", 1)[1].split("&", 1)[0].split("#", 1)[0]
     text = urllib.parse.unquote(text).strip()
 
     # Direct 32-char hex token
     if re.fullmatch(r"[0-9a-fA-F]{32}", text):
         return text.lower()
 
-    # Already decoded signature:::token:::privatetoken
-    for part in text.split(":::"):
-        if re.fullmatch(r"[0-9a-fA-F]{32}", part.strip()):
-            return part.strip().lower()
+    # Already decoded signature:::TOKEN:::privatetoken
+    if ":::" in text:
+        parts = [p.strip() for p in text.split(":::")]
+        if len(parts) >= 2 and re.fullmatch(r"[0-9a-fA-F]{32}", parts[1]):
+            return parts[1].lower()
 
     # Base64-encoded payload from moodlemobile://token=...
     padded = text + ("=" * ((4 - len(text) % 4) % 4))
     try:
         decoded = base64.b64decode(padded).decode("utf-8", errors="ignore")
-        for part in decoded.split(":::"):
-            if re.fullmatch(r"[0-9a-fA-F]{32}", part.strip()):
-                return part.strip().lower()
+        if ":::" in decoded:
+            parts = [p.strip() for p in decoded.split(":::")]
+            if len(parts) >= 2 and re.fullmatch(r"[0-9a-fA-F]{32}", parts[1]):
+                return parts[1].lower()
     except Exception:
         pass
 
